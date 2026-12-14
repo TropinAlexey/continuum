@@ -125,6 +125,17 @@ cnt_resume_cmd() {
     return 1
 }
 
+# The tail every scheduled job runs when it fires: delete its own state files first,
+# then unload the job. The order matters - `launchctl remove` on a job that is
+# currently running kills that job's process, so anything written after it never runs
+# and the plist leaks (an unloaded plist is re-read again at the next login and fires).
+cnt_job_self_clean() { # launchd plist, pending file -> shell code
+    printf 'rm -f %s %s 2>/dev/null;' "'$(sq "$1")'" "'$(sq "$2")'"
+}
+cnt_job_unload() { # launchd label -> shell code
+    printf 'launchctl remove %s 2>/dev/null || true' "'$(sq "$1")'"
+}
+
 cmd_resume() {
     T="${1:-}"; [ -n "$T" ] || { echo "continuum resume: need HH:MM" >&2; exit 1; }
     DIR="${2:-$PWD}"
@@ -158,8 +169,19 @@ cmd_resume() {
         return 0
     fi
 
-    agent=$(printf '%s' "$CNT_RESUME_CMD" | sed 's/^ *//'); agent=${agent%% *}
-    command -v "$agent" >/dev/null 2>&1 || { echo "\`$agent\` not found in PATH" >&2; exit 1; }
+    # Bake the absolute path of the agent binary (the first token of the command)
+    # into the scheduled command: launchd runs jobs with PATH=/usr/bin:/bin:...,
+    # where binaries in ~/.local/bin are not found. Resolve it here, in the user's
+    # shell, whose PATH still knows the agent; sq() keeps odd paths one token.
+    cmd=$(printf '%s' "$cmd" | sed 's/^ *//')
+    agent=${cmd%% *}
+    agent_bin=$(command -v "$agent" 2>/dev/null) || { echo "\`$agent\` not found in PATH" >&2; exit 1; }
+    cmd="$(sq "$agent_bin")${cmd#"$agent"}"
+
+    # The agent binary is only half the story: an agent usually runs helper processes
+    # (node, git, its own binaries). Schedulers give the job their own environment, so
+    # carry the PATH that resolved the agent into the job as well.
+    export_path="export PATH='$(sq "$PATH")'; "
 
     mkdir -p "$CNT_STATE" 2>/dev/null || true
     printf '\n=== scheduled %s for %s in %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$T" "$DIR" >> "$LOG"
@@ -169,6 +191,7 @@ cmd_resume() {
     pending_dir_hash=$(cnt_md5_hash "$DIR")
     pending_file="$CNT_STATE/.continuum-pending-resume-$pending_dir_hash"
     fire_epoch=$(( $(date +%s) + delay ))
+    sq_pending=$(sq "$pending_file")
     # scheduler_info: label for launchd, unit for systemd, pid for daemon/nohup
     scheduler_info=""
     # We'll update this after scheduling succeeds
@@ -210,10 +233,13 @@ cmd_resume() {
             # directory named `x</string></array><key>Program</key>...` must not reshape the
             # job launchd runs. launchd decodes the entities back before sh sees the code.
             xml() { printf '%s' "$1" | sed "s/&/\\&amp;/g; s/'/\\&apos;/g; s/\"/\\&quot;/g; s/</\\&lt;/g; s/>/\\&gt;/g"; }
-            x_dir=$(xml "$sq_dir"); x_log=$(xml "$sq_log"); x_LOG=$(xml "$LOG"); x_plist=$(xml "$(sq "$plist")")
+            x_dir=$(xml "$sq_dir"); x_log=$(xml "$sq_log"); x_LOG=$(xml "$LOG")
             wl_cleanup=""
             [ -n "$wl_pidfile" ] && x_wl=$(xml "$(sq "$wl_pidfile")") && wl_cleanup="kill \$(cat '${x_wl}') 2&gt;/dev/null || true; rm -f '${x_wl}';"
             escaped_cmd=$(printf '%s' "$cmd" | sed "s/&/\\&amp;/g; s/'/\\&apos;/g; s/\"/\\&quot;/g; s/</\\&lt;/g; s/>/\\&gt;/g")
+            x_export=$(printf '%s' "$export_path" | sed "s/&/\\&amp;/g; s/'/\\&apos;/g; s/\"/\\&quot;/g; s/</\\&lt;/g; s/>/\\&gt;/g")
+            self_clean=$(xml "$(cnt_job_self_clean "$plist" "$pending_file")")
+            x_unload=$(xml "$(cnt_job_unload "$label")")
             cat > "$plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -224,7 +250,7 @@ cmd_resume() {
     <string>-i</string>
     <string>sh</string>
     <string>-c</string>
-    <string>cd '${x_dir}' &amp;&amp; printf '\n### %s - resumed in %s\n\n' "\$(date '+%Y-%m-%d %H:%M:%S')" '${x_dir}' &gt;&gt; '${x_log}' &amp;&amp; ${escaped_cmd} &gt;&gt; '${x_log}' 2&gt;&amp;1; s=\$?; printf '\n### end (exit %s) - %s\n' "\$s" '${x_dir}' &gt;&gt; '${x_log}'; word=finished; [ "\$s" -eq 0 ] || word="FAILED (exit \$s)"; osascript -e "on run argv" -e "display notification (item 1 of argv) with title (item 2 of argv)" -e "end run" "\$(basename '${x_dir}')" "continuum resume \$word" 2&gt;/dev/null || true; ${wl_cleanup}launchctl remove '${label}' 2&gt;/dev/null; rm -f '${x_plist}'</string>
+    <string>${x_export}cd '${x_dir}' &amp;&amp; printf '\n### %s - resumed in %s\n\n' "\$(date '+%Y-%m-%d %H:%M:%S')" '${x_dir}' &gt;&gt; '${x_log}' &amp;&amp; ${escaped_cmd} &gt;&gt; '${x_log}' 2&gt;&amp;1; s=\$?; printf '\n### end (exit %s) - %s\n' "\$s" '${x_dir}' &gt;&gt; '${x_log}'; word=finished; [ "\$s" -eq 0 ] || word="FAILED (exit \$s)"; osascript -e "on run argv" -e "display notification (item 1 of argv) with title (item 2 of argv)" -e "end run" "\$(basename '${x_dir}')" "continuum resume \$word" 2&gt;/dev/null || true; ${wl_cleanup}${self_clean} ${x_unload}</string>
   </array>
   <key>StartCalendarInterval</key><dict>
     <key>Hour</key><integer>$(date -r "$fire_epoch" +%H | sed 's/^0//')</integer>
@@ -251,7 +277,7 @@ PLIST
         fi
     elif [ "$(uname)" = "FreeBSD" ] && command -v daemon >/dev/null 2>&1; then
         # FreeBSD daemon(8) — detaches cleanly, survives logout but not reboot.
-        wrapper_script="sleep ${delay} && cd '${sq_dir}' && printf '\n### %s - resumed in %s\n\n' \"\$(date '+%Y-%m-%d %H:%M:%S')\" '${sq_dir}' >> '${sq_log}' && ${cmd} >> '${sq_log}' 2>&1; s=\$?; printf '\n### end (exit %s) - %s\n' \"\$s\" '${sq_dir}' >> '${sq_log}'"
+        wrapper_script="${export_path}sleep ${delay} && cd '${sq_dir}' && printf '\n### %s - resumed in %s\n\n' \"\$(date '+%Y-%m-%d %H:%M:%S')\" '${sq_dir}' >> '${sq_log}' && ${cmd} >> '${sq_log}' 2>&1; s=\$?; printf '\n### end (exit %s) - %s\n' \"\$s\" '${sq_dir}' >> '${sq_log}'; rm -f '${sq_pending}'"
         daemon -p "$CNT_STATE/.continuum-daemon.pid" sh -c "$wrapper_script"
         pid=$(cat "$CNT_STATE/.continuum-daemon.pid" 2>/dev/null || echo "?")
         scheduled=true
@@ -266,7 +292,7 @@ PLIST
         # systemd-inhibit wraps the task to prevent sleep during execution
         inhibit_prefix=""
         command -v systemd-inhibit >/dev/null 2>&1 && inhibit_prefix="systemd-inhibit --what=idle:sleep --who=continuum --why=resume"
-        wrapper_script="cd '${sq_dir}' && printf '\n### %s - resumed in %s\n\n' \"\$(date '+%Y-%m-%d %H:%M:%S')\" '${sq_dir}' >> '${sq_log}' && ${inhibit_prefix:+$inhibit_prefix} ${cmd} >> '${sq_log}' 2>&1; s=\$?; printf '\n### end (exit %s) - %s\n' \"\$s\" '${sq_dir}' >> '${sq_log}'; notify-send 'continuum resume finished (exit '\"\$s\"')' '${sq_dir}' 2>/dev/null || true"
+        wrapper_script="${export_path}cd '${sq_dir}' && printf '\n### %s - resumed in %s\n\n' \"\$(date '+%Y-%m-%d %H:%M:%S')\" '${sq_dir}' >> '${sq_log}' && ${inhibit_prefix:+$inhibit_prefix} ${cmd} >> '${sq_log}' 2>&1; s=\$?; printf '\n### end (exit %s) - %s\n' \"\$s\" '${sq_dir}' >> '${sq_log}'; notify-send 'continuum resume finished (exit '\"\$s\"')' '${sq_dir}' 2>/dev/null || true; rm -f '${sq_pending}'"
         if systemd-run --user --unit="$unit" --on-active="${delay}s" --description="continuum resume" sh -c "$wrapper_script" 2>/dev/null; then
             scheduled=true
             # Update pending file with scheduler info
@@ -284,8 +310,9 @@ PLIST
         # Wakelock wraps the whole process: sleep + task. Releases when it exits.
         wl_wrap=$(cnt_wakelock_wrap)
         nohup ${wl_wrap:+$wl_wrap} sh -c "
-            sleep \"\$1\"
+            ${export_path}sleep \"\$1\"
             $run_wrapper
+            rm -f '$sq_pending' 2>/dev/null || true
         " _ "$delay" "$DIR" "$cmd" >> "$LOG" 2>&1 &
         pid=$!
         scheduled=true
@@ -792,6 +819,35 @@ cmd_doctor() {
         fi
     fi
 
+    # Scheduled resumes that outlived their job (macOS). A plist that is on disk but
+    # not loaded is a job whose own cleanup never finished: launchd reads
+    # ~/Library/LaunchAgents at the next login and fires it again, days later, in a
+    # session that is not waiting for it. A plist that is loaded and older than a day
+    # missed its window and is still armed.
+    if [ "$(uname)" = Darwin ] && [ -d "$HOME/Library/LaunchAgents" ]; then
+        loaded=$(launchctl list 2>/dev/null || true)
+        for f in "$HOME"/Library/LaunchAgents/com.continuum.resume.*.plist; do
+            [ -f "$f" ] || continue
+            lbl=$(sed -n 's/.*<key>Label<\/key><string>\([^<]*\)<\/string>.*/\1/p' "$f" | head -1)
+            [ -n "$lbl" ] || lbl="${f##*/}"; lbl="${lbl%.plist}"
+            if printf '%s\n' "$loaded" | grep -q "[[:space:]]${lbl}\$"; then
+                if [ -n "$(find "$f" -mtime +1 2>/dev/null)" ]; then
+                    if [ -n "$fix" ] && launchctl remove "$lbl" 2>/dev/null && rm -f "$f"; then
+                        say ok "removed stale resume job: $lbl"
+                    else
+                        say warn "stale resume job $lbl (armed for more than a day): continuum doctor --fix"
+                    fi
+                else
+                    say ok "resume job armed: $lbl"
+                fi
+            elif [ -n "$fix" ] && rm -f "$f"; then
+                say ok "removed leaked resume plist: $f"
+            else
+                say warn "leaked resume plist $f (not loaded, fires at the next login): continuum doctor --fix"
+            fi
+        done
+    fi
+
     [ "$fails" -eq 0 ]
 }
 
@@ -903,7 +959,7 @@ cmd_install() {
 
 cmd_cleanup() {
     cleaned=0
-    for f in "$CNT_STATE"/.continuum-warned-* "$CNT_STATE"/.continuum-warned7d-* "$CNT_STATE"/.continuum-cache-* "$CNT_STATE"/.continuum-wakelock-* "$CNT_STATE"/.continuum-limit-*; do
+    for f in "$CNT_STATE"/.continuum-warned-* "$CNT_STATE"/.continuum-warned7d-* "$CNT_STATE"/.continuum-cache-* "$CNT_STATE"/.continuum-wakelock-* "$CNT_STATE"/.continuum-limit-* "$CNT_STATE"/.continuum-pending-resume-*; do
         [ -f "$f" ] || continue
         age=$(find "$f" -mmin +1440 2>/dev/null)
         if [ -n "$age" ]; then
@@ -911,6 +967,20 @@ cmd_cleanup() {
             cleaned=$((cleaned + 1))
         fi
     done
+    # A resume plist that is on disk but not loaded can only be leftover from a job
+    # that never cleaned up after itself: it fires at the next login. Drop those too
+    # (once they are a day old); a job that is still armed is left to `doctor`.
+    if [ "$(uname)" = Darwin ] && [ -d "$HOME/Library/LaunchAgents" ]; then
+        loaded=$(launchctl list 2>/dev/null || true)
+        for f in "$HOME"/Library/LaunchAgents/com.continuum.resume.*.plist; do
+            [ -f "$f" ] || continue
+            [ -n "$(find "$f" -mmin +1440 2>/dev/null)" ] || continue
+            lbl=$(sed -n 's/.*<key>Label<\/key><string>\([^<]*\)<\/string>.*/\1/p' "$f" | head -1)
+            [ -n "$lbl" ] || lbl="${f##*/}"; lbl="${lbl%.plist}"
+            printf '%s\n' "$loaded" | grep -q "[[:space:]]${lbl}\$" && continue
+            rm -f "$f" && cleaned=$((cleaned + 1))
+        done
+    fi
     printf 'Cleaned %s stale files.\n' "$cleaned"
 }
 

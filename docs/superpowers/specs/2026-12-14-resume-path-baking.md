@@ -1,7 +1,8 @@
 # Fix auto-resume agent binary path resolution
 
-Status: in progress
+Status: implemented on `main` (not yet released)
 Date: 2026-12-14
+Commit: 9b74077
 
 ## Problem
 
@@ -82,11 +83,11 @@ Add removal of stale resume plists and pending files.
 
 ## Acceptance
 
-- [ ] Test: After `continuum resume` with `claude` preset, the generated plist contains `Program` or `ProgramArguments` with `/Users/.../bin/claude` not `claude`.
-- [ ] Test: A pending resume file with a launchd scheduler is properly cleaned up (plist deleted after job fires).
-- [ ] Test: `continuum doctor` reports leaked plists and stale jobs.
-- [ ] Live: On a Mac with Claude Code, schedule a resume with `continuum resume`, wait for it to fire. Verify the log shows actual execution, not `command not found`.
-- [ ] PowerShell test: nohup fallback uses absolute path for the agent.
+- [x] Test: After `continuum resume` with `claude` preset, the generated plist contains `Program` or `ProgramArguments` with `/Users/.../bin/claude` not `claude`.
+- [x] Test: A pending resume file with a launchd scheduler is properly cleaned up (plist deleted after job fires).
+- [x] Test: `continuum doctor` reports leaked plists and stale jobs.
+- [x] Live: On a Mac with Claude Code, schedule a resume with `continuum resume`, wait for it to fire. Verify the log shows actual execution, not `command not found`.
+- [x] PowerShell test: nohup fallback uses absolute path for the agent.
 
 ## Later
 

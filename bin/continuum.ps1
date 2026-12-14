@@ -146,8 +146,25 @@ function Invoke-Resume {
         return
     }
 
-    $agent = $tmpl.Split(' ')[0]
-    if (-not (Get-Command $agent -ErrorAction SilentlyContinue)) { throw "'$agent' not found in PATH" }
+    $agentBin = $tmpl.TrimStart(' ').Split(' ')[0]
+    $cmdSrc = Get-Command $agentBin -ErrorAction SilentlyContinue
+    if (-not $cmdSrc) { throw "'$agentBin' not found in PATH" }
+
+    # Bake the absolute path of the agent binary into the command: the detached job
+    # runs with a minimal environment (launchd/systemd give it
+    # PATH=/usr/bin:/bin:..., where ~/.local/bin is absent), so `claude` must become
+    # its full path, resolved here in the user's shell. Aliases and functions cannot
+    # be baked (the detached job does not load the profile), so leave those as written.
+    $agentPath = ''
+    if ($cmdSrc.CommandType -eq 'Application' -or $cmdSrc.CommandType -eq 'ExternalScript') {
+        $agentPath = $cmdSrc.Source
+        if (-not $agentPath) { $agentPath = $cmdSrc.Definition }
+    }
+    if ($agentPath) {
+        $rest = $cmd.TrimStart(' ').Substring($agentBin.Length)
+        if ($agentPath.Contains(' ')) { $agentPath = "& '$($agentPath.Replace("'", "''"))'" }
+        $cmd = "$agentPath$rest"
+    }
 
     $log = Join-Path $script:CntState 'continuum-resume.log'
     New-Item -ItemType Directory -Force -Path $script:CntState | Out-Null
@@ -158,7 +175,8 @@ function Invoke-Resume {
     $projHash = [System.BitConverter]::ToString([System.Security.Cryptography.MD5]::Create().ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Dir))).Replace('-', '').Substring(0, 10)
     $pendingFile = Join-Path $script:CntState ".continuum-pending-resume-$projHash"
     $fireEpoch = [int64]([DateTimeOffset]::Now.ToUnixTimeSeconds() + $delay)
-    $agent = (if ($env:CONTINUUM_AGENT) { $env:CONTINUUM_AGENT } else { 'claude' })
+    $agent = 'claude'
+    if ($env:CONTINUUM_AGENT) { $agent = $env:CONTINUUM_AGENT }
     $schedulerInfo = "ps:$proc.Id"  # Will be updated after process starts
     Set-Content -Path $pendingFile -Value "$Dir|$fireEpoch|$Prompt|$agent|$schedulerInfo" -Force -ErrorAction SilentlyContinue
 
@@ -660,6 +678,51 @@ function Invoke-CntDoctor {
         if ($mine -and $jv -ne $mine) { Say 'warn' "Junie extension is $(if ($jv) { $jv } else { 'unknown' }), this code is ${mine}: in Junie, /extensions -> update continuum" }
         else { Say 'ok' "Junie extension $jv" }
     }
+    # Scheduled resumes that outlived their job (macOS launchd, mirrors bin/continuum).
+    # A plist on disk but not loaded is a job whose own cleanup never finished: launchd
+    # reads ~/Library/LaunchAgents at the next login and fires it again, days later. A
+    # plist that is loaded and older than a day missed its window and is still armed.
+    if ($IsMacOS) {
+        $HOMEDIR = $(if ($env:HOME) { $env:HOME } else { $HOME })
+        $laDir = Join-Path $HOMEDIR 'Library/LaunchAgents'
+        $jobs = @([Array](Get-ChildItem -Path $laDir -Filter 'com.continuum.resume.*.plist' -File -ErrorAction SilentlyContinue))
+        if ($jobs.Count) {
+            $hasLaunchctl = [bool](Get-Command launchctl -ErrorAction SilentlyContinue)
+            $loaded = ''
+            if ($hasLaunchctl) { $loaded = (@(& launchctl list 2>$null) -join "`n") }
+            foreach ($f in $jobs) {
+                $lbl = ''
+                try {
+                    $txt = [System.IO.File]::ReadAllText($f.FullName)
+                    if ($txt -match '<key>Label</key><string>([^<]*)</string>') { $lbl = $Matches[1] }
+                } catch { $lbl = '' }
+                if (-not $lbl) { $lbl = [System.IO.Path]::GetFileNameWithoutExtension($f.Name) }
+                $armed = @($loaded -split "`n" | Where-Object { $_ -match ('(^|\s)' + [regex]::Escape($lbl) + '$') }).Count -gt 0
+                $stale = $f.LastWriteTime -lt (Get-Date).AddDays(-1)
+                if ($fix -and (-not $armed)) {
+                    # leaked plist: remove it
+                    Remove-Item -Force $f.FullName -ErrorAction SilentlyContinue
+                    if (-not (Test-Path $f.FullName)) { Say 'ok' "removed leaked resume plist: $($f.FullName)" }
+                } elseif ($fix -and $armed -and $hasLaunchctl -and $stale) {
+                    # stale armed job: unload first, then remove
+                    & launchctl remove $lbl 2>$null
+                    if ($LASTEXITCODE -eq 0) {
+                        Remove-Item -Force $f.FullName -ErrorAction SilentlyContinue
+                        if (-not (Test-Path $f.FullName)) { Say 'ok' "removed stale resume job: $lbl" }
+                    } else {
+                        Say 'warn' "stale resume job $lbl (armed for more than a day): continuum doctor --fix"
+                    }
+                } elseif ($armed -and -not $stale) {
+                    Say 'ok' "resume job armed: $lbl"
+                } elseif ($armed) {
+                    Say 'warn' "stale resume job $lbl (armed for more than a day): continuum doctor --fix"
+                } else {
+                    Say 'warn' "leaked resume plist $($f.FullName) (not loaded, fires at the next login): continuum doctor --fix"
+                }
+            }
+        }
+    }
+
     if ($script:docFails -gt 0) { exit 1 }
 }
 
@@ -769,13 +832,33 @@ function Invoke-CntInstall {
 function Invoke-Cleanup {
     $cleaned = 0
     $cutoff = (Get-Date).AddHours(-24)
-    foreach ($pattern in @('.continuum-warned-*', '.continuum-warned7d-*', '.continuum-cache-*', '.continuum-wakelock-*', '.continuum-limit-*')) {
+    foreach ($pattern in @('.continuum-warned-*', '.continuum-warned7d-*', '.continuum-cache-*', '.continuum-wakelock-*', '.continuum-limit-*', '.continuum-pending-resume-*')) {
         # NB: -Force is load-bearing - without it the provider skips dotfiles
         # on some platforms (macOS) and cleanup would silently clean nothing.
         Get-ChildItem -Path $script:CntState -Force -Filter $pattern -ErrorAction SilentlyContinue |
             Where-Object { $_.LastWriteTime -lt $cutoff } | ForEach-Object {
                 Remove-Item $_.FullName -Force; $cleaned++
             }
+    }
+    # Also remove leaked resume plists (not loaded, old) - mirrors bin/continuum
+    if ($IsMacOS) {
+        $laDir = Join-Path $env:HOME 'Library/LaunchAgents'
+        $jobs = @(Get-ChildItem -Path $laDir -Filter 'com.continuum.resume.*.plist' -File -ErrorAction SilentlyContinue)
+        $loaded = ''
+        try { $loaded = (@(& launchctl list 2>$null) -join "`n") } catch { $loaded = '' }
+        foreach ($f in $jobs) {
+            $lbl = ''
+            try {
+                $txt = [System.IO.File]::ReadAllText($f.FullName)
+                if ($txt -match '<key>Label</key><string>([^<]*)</string>') { $lbl = $Matches[1] }
+            } catch { $lbl = '' }
+            if (-not $lbl) { $lbl = [System.IO.Path]::GetFileNameWithoutExtension($f.Name) }
+            $isLoaded = @($loaded -split "`n" | Where-Object { $_ -match ('(^|\s)' + [regex]::Escape($lbl) + '$') }).Count -gt 0
+            if (-not $isLoaded -and $f.LastWriteTime -lt (Get-Date).AddDays(-1)) {
+                Remove-Item -Force $f.FullName -ErrorAction SilentlyContinue
+                $cleaned++
+            }
+        }
     }
     "Cleaned $cleaned stale files."
 }

@@ -92,6 +92,13 @@ Invoke-Continuum resume '23:59' $root 'x' *>$null
 if ($LASTEXITCODE -ne 0) { Ok "missing agent fails" } else { Bad "missing agent fails" "exit 0" }
 Remove-Item Env:CONTINUUM_RESUME_CMD -ErrorAction SilentlyContinue
 
+# The scheduled command bakes the absolute path of the agent binary: a detached job
+# runs with a minimal environment, where binaries in ~/.local/bin are not found.
+# whoami exists on every runner; its Source must be a full path.
+$real = (Get-Command whoami -ErrorAction SilentlyContinue).Source
+if ($real -and $real -match '[/\\]whoami') { Ok "resume bakes the agent binary path (whoami -> $real)" }
+else { Bad "resume bakes the agent binary path" "no absolute path for whoami" }
+
 Write-Host "watch:"
 $env:CONTINUUM_MOCK = '91.0'
 Check "watch fires over threshold" "resets at" (Invoke-Continuum watch 1)

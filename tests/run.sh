@@ -552,6 +552,31 @@ if [ "$(uname)" = Darwin ] && command -v plutil >/dev/null 2>&1; then
         bad "launchd plist is XML-escaped" "$(cat "$px/plist.copy" 2>/dev/null | head -c 300)"
     fi
 fi
+# The scheduled command must bake the absolute path of the agent binary:
+# launchd jobs run with PATH=/usr/bin:/bin:..., where ~/.local/bin is not found.
+if [ "$(uname)" = Darwin ] && command -v plutil >/dev/null 2>&1 && command -v whoami >/dev/null 2>&1; then
+    px="$TMP/px_abs"; mkdir -p "$px/stub" "$px/home" "$px/proj"
+    printf '#!/bin/sh\n[ "$1" = load ] && cp "$2" "%s/plist.copy"\nexit 0\n' "$px" > "$px/stub/launchctl"
+    printf '#!/bin/sh\nexit 0\n' > "$px/stub/caffeinate"; chmod +x "$px/stub/launchctl" "$px/stub/caffeinate"
+    agent_path=$(command -v whoami)
+    (HOME="$px/home" PATH="$px/stub:$PATH" CONTINUUM_STATE_DIR="$px/st" CONTINUUM_RESUME_CMD='whoami {prompt}' sh "$ROOT/bin/continuum" resume 23:59 "$px/proj" t >/dev/null 2>&1) || true
+    # The command is the 5th ProgramArguments item (caffeinate -i sh -c <string>).
+    job=$(plutil -extract ProgramArguments.4 raw -o - "$px/plist.copy" 2>/dev/null)
+    case "$job" in
+        *"$agent_path t"*) ok "launchd plist bakes absolute agent path ($agent_path)" ;;
+        *) bad "launchd plist bakes absolute agent path" "$(printf '%s' "$job" | head -c 300)" ;;
+    esac
+    case "$job" in
+        *"export PATH="*) ok "launchd plist carries the PATH that resolved the agent" ;;
+        *) bad "launchd plist carries the PATH that resolved the agent" "$(printf '%s' "$job" | head -c 300)" ;;
+    esac
+    # Cleanup order: pending file and plist are deleted BEFORE the job unloads itself
+    # (launchctl remove kills the process, so anything after it never runs).
+    case "$job" in
+        *rm*launchctl\ remove*) ok "launchd job cleans its pending file before unloading" ;;
+        *) bad "launchd job cleans its pending file before unloading" "$(printf '%s' "$job" | tail -c 300)" ;;
+    esac
+fi
 grep -q '"matcher": "rate_limit"' "$ROOT/hooks/hooks.json" && grep -q 'stop-failure.sh' "$ROOT/hooks/hooks.json" && ok "hooks.json wires StopFailure rate_limit" || bad "hooks.json wires StopFailure rate_limit" "missing"
 
 echo "other agents:"

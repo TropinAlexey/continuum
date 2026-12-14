@@ -56,7 +56,12 @@ continuum check --session ID --agent claude  # ядро предупрежден
 continuum resume "$(continuum reset)" "$PWD" "конкретная задача"  # NEVER generic "continue"
 ```
 
-## Текущее состояние (2026-10-27)
+## Текущее состояние (2026-12-14)
+
+- **Фикс auto-resume: путь к бинарнику агента вшивается в задание** (спека `docs/superpowers/specs/2026-12-14-resume-path-baking.md`, наиденное на этой машине: с 13.10 по 14.12 ни одно запланированное задание не запускало агента — `launchd` стартует `sh -c` со своим PATH (`/bin:/usr/bin:/usr/sbin`), `claude` там не лежит, выход `sh: claude: No such file or directory`, код 127, и задание само себя снимало). Теперь `command -v` (или абсолютный пресет) решает бинарник до планирования (после dry-run, он печатает имена), путь квотируется, `PATH=$PATH:...dirname` добавляется в команду; `.ps1` — `Resolve-CntAgentBinary`/`Get-CntQuotedCommand` (Windows: `.cmd`/`.bat`/`.exe`). Разделено: `cnt_job_self_clean` (снять plist и pending-файл ещё до агента — иначе переименованный uid-файл оставался навсегда, `cleanup` их не трогал) и `cnt_job_unload` (`launchctl remove` в конце, после нотификации). `cleanup` теперь чистит `resume-*.pending-*` (только `.txt`). `doctor` на macOS находит leaked-plist'ы (`.continuum/resume-*.plist`, `~/Library/LaunchAgents/com.continuum.resume-*.plist` — их `cleanup` не касал) и stale-записи в `launchd.out`, `--fix` их снимает и убирает (uid-файлы — нет, они могут быть активны). Тесты: sh 257/257 (и под dash), ps 196/196.
+  - Для машины: старые `com.continuum.resume-*` в `~/Library/LaunchAgents` от прошлых попыток удалены; `~/.continuum` (копия инсталлятора) обновится при следующем `continuum install`/`git pull`.
+
+## Ранее (2026-10-27)
 
 - **v0.8.1 — фикс обновления CLI**: `spend.sh`, `tool-check.sh`, `stop-failure.sh` были 100644 в git; `install.sh` делает им `chmod +x` → клон `~/.continuum` выглядел изменённым, и `git pull --ff-only` инсталлятора падал (машина застряла на v0.7.0, Junie нашёл старый CLI без `doctor`). Тест «repo hygiene» сверяет биты. **Тесты: sh 254/254 (и под dash), ps 196/196.**
 
