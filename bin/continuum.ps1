@@ -685,7 +685,7 @@ function Invoke-CntDoctor {
     if ($IsMacOS) {
         $HOMEDIR = $(if ($env:HOME) { $env:HOME } else { $HOME })
         $laDir = Join-Path $HOMEDIR 'Library/LaunchAgents'
-        $jobs = @([Array](Get-ChildItem -Path $laDir -Filter 'com.continuum.resume.*.plist' -File -ErrorAction SilentlyContinue))
+        $jobs = @(Get-ChildItem -Path $laDir -Filter 'com.continuum.resume.*.plist' -File -ErrorAction SilentlyContinue)
         if ($jobs.Count) {
             $hasLaunchctl = [bool](Get-Command launchctl -ErrorAction SilentlyContinue)
             $loaded = ''
